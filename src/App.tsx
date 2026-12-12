@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from 'react';
 import * as XLSX from 'xlsx';
 import { Header } from './components/Header';
 import { SessionBar } from './components/SessionBar';
@@ -11,9 +11,7 @@ import { ImportSection } from './components/ImportSection';
 import { ScannerSection } from './components/ScannerSection';
 import { StatsCards } from './components/StatsCards';
 import { ReviewTable } from './components/ReviewTable';
-import { PrintReceipt } from './components/PrintReceipt';
-import { EditModal } from './components/EditModal';
-import { NewReturnModal } from './components/NewReturnModal';
+import { OfflineIndicator } from './components/OfflineIndicator';
 
 import { Session, ReturnItem, JardItem, ReturnMeta, ItemCondition, Language, FilterType } from './types';
 import { playSuccessBeep, playAlarmSound } from './utils/audio';
@@ -25,23 +23,41 @@ import {
 } from './utils/excelParser';
 import { smartExport, downloadSampleExcelTemplate } from './utils/excelExporter';
 import { analyzeTransferRoute } from './utils/routeAnalyzer';
-import { InvoiceDiscrepancyInspector } from './components/InvoiceDiscrepancyInspector';
-import { OfflineIndicator } from './components/OfflineIndicator';
-import { OfflineGuideModal } from './components/OfflineGuideModal';
 import { useThemeManager } from './hooks/useThemeManager';
-import { ThemeSettingsModal } from './components/ThemeSettingsModal';
-import { ExeConverterModal } from './components/ExeConverterModal';
-import { WhatsAppReportModal } from './components/WhatsAppReportModal';
-import { UploadGatekeeper } from './components/UploadGatekeeper';
-import { Keyboard } from 'lucide-react';
+import { ArrowUp, Barcode, Table2, ChevronDown, ChevronUp, ShieldAlert } from 'lucide-react';
 import {
   saveAppStateOffline,
+  flushSessionsSync,
   loadSyncFallbackState,
   loadAppStateOffline,
   clearOfflineStorage,
 } from './utils/offlineStorage';
 
-const AUTO_SAVE_INTERVAL = 30 * 1000; // 30 seconds backup heartbeat (in addition to instant save on every scan)
+// Lazy-loaded heavy modals & secondary panels for faster initial load & zero scan overhead
+const PrintReceipt = lazy(() => import('./components/PrintReceipt').then((m) => ({ default: m.PrintReceipt })));
+const EditModal = lazy(() => import('./components/EditModal').then((m) => ({ default: m.EditModal })));
+const NewReturnModal = lazy(() => import('./components/NewReturnModal').then((m) => ({ default: m.NewReturnModal })));
+const InvoiceDiscrepancyInspector = lazy(() =>
+  import('./components/InvoiceDiscrepancyInspector').then((m) => ({ default: m.InvoiceDiscrepancyInspector }))
+);
+const OfflineGuideModal = lazy(() =>
+  import('./components/OfflineGuideModal').then((m) => ({ default: m.OfflineGuideModal }))
+);
+const ThemeSettingsModal = lazy(() =>
+  import('./components/ThemeSettingsModal').then((m) => ({ default: m.ThemeSettingsModal }))
+);
+const ExeConverterModal = lazy(() =>
+  import('./components/ExeConverterModal').then((m) => ({ default: m.ExeConverterModal }))
+);
+const WhatsAppReportModal = lazy(() =>
+  import('./components/WhatsAppReportModal').then((m) => ({ default: m.WhatsAppReportModal }))
+);
+const UploadGatekeeper = lazy(() =>
+  import('./components/UploadGatekeeper').then((m) => ({ default: m.UploadGatekeeper }))
+);
+
+const AUTO_SAVE_INTERVAL = 30 * 1000; // 30 seconds backup heartbeat
+const SCAN_SAVE_DEBOUNCE_MS = 650; // Non-blocking debounced save after rapid scans
 
 export default function App() {
   const initialSync = useMemo(() => loadSyncFallbackState(), []);
@@ -96,6 +112,9 @@ export default function App() {
   const [isThemeModalOpen, setIsThemeModalOpen] = useState<boolean>(false);
   const [isExeModalOpen, setIsExeModalOpen] = useState<boolean>(false);
   const [isWhatsAppModalOpen, setIsWhatsAppModalOpen] = useState<boolean>(false);
+  const [showImportPanel, setShowImportPanel] = useState<boolean>(false);
+  const [showDiscrepancyRadar, setShowDiscrepancyRadar] = useState<boolean>(false);
+  const [isPrintReady, setIsPrintReady] = useState<boolean>(false);
 
   // Animation Toggle State (persisted in LocalStorage)
   const [animationsEnabled, setAnimationsEnabled] = useState<boolean>(() => {
@@ -146,16 +165,18 @@ export default function App() {
     return () => clearTimeout(timer);
   }, []);
 
-  // Visual screen flash
+  // Zero-reflow visual screen flash using requestAnimationFrame
+  const flashTimerRef = useRef<number | null>(null);
   const triggerVisualFeedback = useCallback((isSuccess: boolean) => {
     const className = isSuccess ? 'flash-success' : 'flash-error';
     document.body.classList.remove('flash-success', 'flash-error');
-    // Trigger reflow
-    void document.body.offsetWidth;
-    document.body.classList.add(className);
-    setTimeout(() => {
-      document.body.classList.remove(className);
-    }, 500);
+    if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+    requestAnimationFrame(() => {
+      document.body.classList.add(className);
+      flashTimerRef.current = window.setTimeout(() => {
+        document.body.classList.remove(className);
+      }, 350);
+    });
   }, []);
 
   // Sync RTL / LTR document direction
@@ -232,25 +253,49 @@ export default function App() {
     [sessions, activeSessionId, masterCatalog, lang, showMessage]
   );
 
-  // Instant save on EVERY change to sessions, activeSessionId, or masterCatalog (zero data loss on power cut!)
+  // Keep latest state in a ref for fast unload flushes without recreating listeners
+  const latestStateRef = useRef({ sessions, activeSessionId, masterCatalog });
   useEffect(() => {
-    if (!isHydrated) return;
-    saveToLocalStorage(false);
-  }, [sessions, activeSessionId, masterCatalog, isHydrated, saveToLocalStorage]);
+    latestStateRef.current = { sessions, activeSessionId, masterCatalog };
+  }, [sessions, activeSessionId, masterCatalog]);
+
+  // Debounced non-blocking auto-save on state changes (zero lag during rapid barcode scanning)
+  useEffect(() => {
+    if (!isHydrated || sessions.length === 0) return;
+    const timer = window.setTimeout(() => {
+      void saveAppStateOffline({
+        sessions,
+        activeSessionId,
+        masterCatalog,
+      }).then(() => {
+        const timeStr = new Date().toLocaleTimeString(lang === 'ar' ? 'ar-EG' : 'en-US', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        });
+        setAutoSaveTime(timeStr);
+      });
+    }, SCAN_SAVE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [sessions, activeSessionId, masterCatalog, isHydrated, lang]);
 
   // Heartbeat + pagehide / visibilitychange / beforeunload protection
   useEffect(() => {
     const interval = setInterval(() => {
-      saveToLocalStorage(false);
+      const { sessions: s, activeSessionId: aid, masterCatalog: mc } = latestStateRef.current;
+      if (s.length > 0) {
+        void saveAppStateOffline({ sessions: s, activeSessionId: aid, masterCatalog: mc });
+      }
     }, AUTO_SAVE_INTERVAL);
 
     const handleFlushSave = () => {
-      saveToLocalStorage(false);
+      const { sessions: s, activeSessionId: aid } = latestStateRef.current;
+      flushSessionsSync({ sessions: s, activeSessionId: aid });
     };
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        saveToLocalStorage(false);
+        handleFlushSave();
       }
     };
 
@@ -264,7 +309,7 @@ export default function App() {
       window.removeEventListener('pagehide', handleFlushSave);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [saveToLocalStorage]);
+  }, []);
 
   // Active Session
   const activeSession = useMemo(() => {
@@ -531,15 +576,15 @@ export default function App() {
       prev.map((sess) => {
         if (sess.id !== activeSession.id) return sess;
 
-        // Save current jardData state for undo
+        // Lightweight delta undo snapshot (~200 bytes instead of serializing entire jardData)
         const newUndoStack = [...sess.undoStack];
-        if (newUndoStack.length >= 15) newUndoStack.shift();
-        newUndoStack.push(JSON.stringify(sess.jardData));
+        if (newUndoStack.length >= 25) newUndoStack.shift();
+        newUndoStack.push(JSON.stringify({ __delta: true, key, prev: sess.jardData[key] || null }));
 
-        const updatedInventoryMap = { ...sess.inventoryMap };
-        if (!updatedInventoryMap[key]) {
-          updatedInventoryMap[key] = item!;
-        }
+        // Only clone inventoryMap when adding a new master item not already in the invoice
+        const updatedInventoryMap = sess.inventoryMap[key]
+          ? sess.inventoryMap
+          : { ...sess.inventoryMap, [key]: item! };
 
         const existingJard = sess.jardData[key] || {
           itemName: item!.itemName,
@@ -600,7 +645,7 @@ export default function App() {
     triggerVisualFeedback(true);
   };
 
-  // Undo Handler
+  // Undo Handler (supports both lightweight delta snapshots and legacy full snapshots)
   const handleUndo = () => {
     if (!activeSession || activeSession.undoStack.length === 0) return;
 
@@ -612,10 +657,23 @@ export default function App() {
         if (!lastStateStr) return sess;
 
         try {
-          const restoredJardData = JSON.parse(lastStateStr);
+          const parsed = JSON.parse(lastStateStr);
+          if (parsed && parsed.__delta && typeof parsed.key === 'string') {
+            const nextJard = { ...sess.jardData };
+            if (parsed.prev) {
+              nextJard[parsed.key] = parsed.prev;
+            } else {
+              delete nextJard[parsed.key];
+            }
+            return {
+              ...sess,
+              jardData: nextJard,
+              undoStack: newStack,
+            };
+          }
           return {
             ...sess,
-            jardData: restoredJardData,
+            jardData: parsed,
             undoStack: newStack,
           };
         } catch {
@@ -767,13 +825,16 @@ export default function App() {
     }
   };
 
-  // Print Receipt directly
+  // Print Receipt directly (lazy-mounts PrintReceipt only when printing)
   const handlePrintReceipt = () => {
     if (!activeSession || Object.keys(activeSession.inventoryMap).length === 0) {
       showMessage(lang === 'ar' ? 'لا توجد بيانات لطبعها في هذا الإذن!' : 'No data to print!', 'error');
       return;
     }
-    window.print();
+    setIsPrintReady(true);
+    setTimeout(() => {
+      window.print();
+    }, 120);
   };
 
   // Complete, Approve & Auto Download Multi-Sheet Excel (All, Shortages, Surpluses)
@@ -1048,71 +1109,77 @@ export default function App() {
           lang={lang}
         />
 
-        {/* 1. Import Section */}
-        <ImportSection
-          session={activeSession}
-          onFileUpload={handleFileUpload}
-          onMasterUpload={handleMasterUpload}
-          masterCatalogCount={Object.keys(masterCatalog).length}
-          autoSaveTime={autoSaveTime}
-          lang={lang}
-        />
+        {/* 1. Compact Status Bar (when sheets are loaded) OR Full Import Section */}
+        {isGateOpen && !showImportPanel ? (
+          <div className="bg-white border border-slate-200/90 rounded-2xl px-3.5 py-2.5 mb-3 shadow-2xs flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-700">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 font-black">
+                ✅ {isAr ? 'الفاتورة:' : 'Invoice:'} {Object.keys(activeSession!.inventoryMap).length} {isAr ? 'صنف' : 'items'}
+              </span>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-50 text-sky-800 border border-sky-200 font-black">
+                📦 {isAr ? 'الماستر:' : 'Master:'} {Object.keys(masterCatalog).length} {isAr ? 'صنف' : 'items'}
+              </span>
+              {autoSaveTime && (
+                <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-bold text-slate-500">
+                  🛡️ {isAr ? `حفظ تلقائي ${autoSaveTime}` : `Saved ${autoSaveTime}`}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowImportPanel(true)}
+              className="inline-flex items-center gap-1.5 text-xs font-black px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors cursor-pointer"
+            >
+              <span>{isAr ? 'تغيير / رفع الشيتات' : 'Manage Sheets'}</span>
+              <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        ) : (
+          <div className="relative">
+            {isGateOpen && (
+              <div className="flex justify-end mb-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowImportPanel(false)}
+                  className="inline-flex items-center gap-1 text-xs font-bold px-3 py-1 rounded-lg bg-slate-200/80 hover:bg-slate-300 text-slate-700 cursor-pointer"
+                >
+                  <span>{isAr ? 'إخفاء قسم الرفع' : 'Hide Upload Panel'}</span>
+                  <ChevronUp className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+            <ImportSection
+              session={activeSession}
+              onFileUpload={handleFileUpload}
+              onMasterUpload={handleMasterUpload}
+              masterCatalogCount={Object.keys(masterCatalog).length}
+              autoSaveTime={autoSaveTime}
+              lang={lang}
+            />
+          </div>
+        )}
 
         {/* 2. Mandatory Upload Gatekeeper OR Unlocked Workbench Screens */}
         {!isGateOpen ? (
-          <UploadGatekeeper
-            session={activeSession}
-            masterCatalogCount={Object.keys(masterCatalog).length}
-            onTriggerInvoiceUpload={() => {
-              const input = document.getElementById('invoice-file-input') as HTMLInputElement;
-              input?.click();
-            }}
-            onTriggerMasterUpload={() => {
-              const input = document.getElementById('master-file-input') as HTMLInputElement;
-              input?.click();
-            }}
-            onLoadDemoData={handleLoadDemoData}
-            lang={lang}
-          />
+          <Suspense fallback={<div className="p-8 text-center text-sm font-bold text-slate-400">جاري التحميل...</div>}>
+            <UploadGatekeeper
+              session={activeSession}
+              masterCatalogCount={Object.keys(masterCatalog).length}
+              onTriggerInvoiceUpload={() => {
+                const input = document.getElementById('invoice-file-input') as HTMLInputElement;
+                input?.click();
+              }}
+              onTriggerMasterUpload={() => {
+                const input = document.getElementById('master-file-input') as HTMLInputElement;
+                input?.click();
+              }}
+              onLoadDemoData={handleLoadDemoData}
+              lang={lang}
+            />
+          </Suspense>
         ) : (
           <>
-            {/* Gatekeeper Unlocked Status Banner */}
-            <div className="bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-700 text-white rounded-2xl p-3 sm:p-4 mb-4 shadow-md flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 animate-fadeIn">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-white/20 flex items-center justify-center font-black flex-shrink-0">
-                  🔓
-                </div>
-                <div>
-                  <div className="text-xs sm:text-sm font-black flex items-center gap-1.5">
-                    <span>
-                      {isAr
-                        ? 'بوابة التشغيل مفتوحة بالكامل (Upload Gatekeeper Unlocked) ✅'
-                        : 'Upload Gatekeeper Unlocked ✅'}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-emerald-100 font-semibold mt-0.5">
-                    {isAr
-                      ? `تم التحقق من اكتمال الشيتين معاً بنجاح (الفاتورة: ${Object.keys(activeSession.inventoryMap).length} صنف | الماستر: ${Object.keys(masterCatalog).length} صنف) - شاشات المسح والاستلام والجداول مفعلة بالكامل للعمل.`
-                      : `Both sheets verified (Invoice: ${Object.keys(activeSession.inventoryMap).length} items | Master: ${Object.keys(masterCatalog).length} items) - All tools active.`}
-                  </p>
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto flex-shrink-0">
-                <span className="text-[10px] font-black px-2.5 py-1 rounded-full bg-amber-300 text-slate-950 shadow-2xs flex items-center gap-1">
-                  <span>🛡️</span>
-                  <span>
-                    {isAr
-                      ? `حفظ فوري أوفلاين ضد فصل الجهاز ${autoSaveTime ? `(${autoSaveTime})` : ''}`
-                      : `Instant Offline Save ${autoSaveTime ? `(${autoSaveTime})` : ''}`}
-                  </span>
-                </span>
-                <span className="text-[10px] font-black uppercase px-2.5 py-1 rounded-full bg-white text-emerald-800 shadow-2xs">
-                  {isAr ? 'جاهز للمسح والاستلام' : 'Ready to Scan & Audit'}
-                </span>
-              </div>
-            </div>
-
-            {/* 2. Scanner & Input Section */}
+            {/* 2. Scanner & Input Section (Front and Center) */}
             <ScannerSection
               session={activeSession}
               masterCatalog={masterCatalog}
@@ -1131,85 +1198,155 @@ export default function App() {
               hasMaster={hasMaster}
             />
 
-            {/* Stats 7 Cards */}
+            {/* Compact Stats Summary */}
             <StatsCards session={activeSession} lang={lang} />
 
-            {/* 3. Dedicated Invoice Discrepancy Inspector & Radar */}
-            <InvoiceDiscrepancyInspector
-              session={activeSession}
-              onEditItem={(code) => {
-                setHighlightedCode(code);
-                const key = code.toUpperCase();
-                if (activeSession) {
-                  const j = activeSession.jardData[key] || {
-                    itemName: activeSession.inventoryMap[key]?.itemName || code,
-                    code,
-                    systemQty: activeSession.inventoryMap[key]?.systemQty || 0,
-                    soundQty: 0,
-                    damagedQty: 0,
-                    countedQty: 0,
-                    price: activeSession.inventoryMap[key]?.price || 0,
-                    cost: activeSession.inventoryMap[key]?.cost || 0,
-                    category: activeSession.inventoryMap[key]?.category || 'عام',
-                    time: Date.now(),
-                  };
-                  setEditingItem(j);
-                }
-              }}
-              onFilterSelect={setActiveFilter}
-              currentFilter={activeFilter}
-              onResetCounts={handleResetSession}
-              lang={lang}
-            />
+            {/* 3. Collapsible Discrepancy Radar (Lazy-loaded on demand to keep page fast & clean) */}
+            <div className="mb-3">
+              <button
+                type="button"
+                onClick={() => setShowDiscrepancyRadar((v) => !v)}
+                className="w-full flex items-center justify-between px-4 py-2.5 bg-white hover:bg-slate-50 border border-slate-200/90 rounded-2xl shadow-2xs text-xs sm:text-sm font-black text-slate-800 transition-colors cursor-pointer"
+              >
+                <span className="flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 text-rose-600" />
+                  <span>{isAr ? 'رادار كشف الفوارق التفصيلي (العجز والزيادة)' : 'Detailed Discrepancy Radar'}</span>
+                </span>
+                <span className="inline-flex items-center gap-1 text-xs font-bold text-slate-500">
+                  <span>{showDiscrepancyRadar ? (isAr ? 'إخفاء' : 'Hide') : (isAr ? 'عرض' : 'Show')}</span>
+                  {showDiscrepancyRadar ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                </span>
+              </button>
+
+              {showDiscrepancyRadar && (
+                <div className="mt-2">
+                  <Suspense fallback={<div className="p-4 text-center text-xs font-bold text-slate-400">جاري تحميل الرادار...</div>}>
+                    <InvoiceDiscrepancyInspector
+                      session={activeSession}
+                      onEditItem={(code) => {
+                        setHighlightedCode(code);
+                        const key = code.toUpperCase();
+                        if (activeSession) {
+                          const j = activeSession.jardData[key] || {
+                            itemName: activeSession.inventoryMap[key]?.itemName || code,
+                            code,
+                            systemQty: activeSession.inventoryMap[key]?.systemQty || 0,
+                            soundQty: 0,
+                            damagedQty: 0,
+                            countedQty: 0,
+                            price: activeSession.inventoryMap[key]?.price || 0,
+                            cost: activeSession.inventoryMap[key]?.cost || 0,
+                            category: activeSession.inventoryMap[key]?.category || 'عام',
+                            time: Date.now(),
+                          };
+                          setEditingItem(j);
+                        }
+                      }}
+                      onFilterSelect={setActiveFilter}
+                      currentFilter={activeFilter}
+                      onResetCounts={handleResetSession}
+                      lang={lang}
+                    />
+                  </Suspense>
+                </div>
+              )}
+            </div>
 
             {/* 4. Review & Audit Table (Full Width) */}
-            <ReviewTable
-              session={activeSession}
-              onEditItem={(code) => {
-                setHighlightedCode(code);
-                const key = code.toUpperCase();
-                if (activeSession) {
-                  const j = activeSession.jardData[key] || {
-                    itemName: activeSession.inventoryMap[key]?.itemName || code,
-                    code,
-                    systemQty: activeSession.inventoryMap[key]?.systemQty || 0,
-                    soundQty: 0,
-                    damagedQty: 0,
-                    countedQty: 0,
-                    price: activeSession.inventoryMap[key]?.price || 0,
-                    cost: activeSession.inventoryMap[key]?.cost || 0,
-                    category: activeSession.inventoryMap[key]?.category || 'عام',
-                    time: Date.now(),
-                  };
-                  setEditingItem(j);
-                }
-              }}
-              onExportExcel={handleExportExcel}
-              onPrintReceipt={handlePrintReceipt}
-              onCompleteAndExport={handleCompleteAndExport}
-              onManualSave={() => saveToLocalStorage(true)}
-              onOpenWhatsApp={() => setIsWhatsAppModalOpen(true)}
-              onResetSession={handleResetSession}
-              highlightedCode={highlightedCode}
-              lastScannedCode={lastScannedCode}
-              lang={lang}
-              filter={activeFilter}
-              onFilterChange={setActiveFilter}
-            />
+            <div id="review-table-section">
+              <ReviewTable
+                session={activeSession}
+                onEditItem={(code) => {
+                  setHighlightedCode(code);
+                  const key = code.toUpperCase();
+                  if (activeSession) {
+                    const j = activeSession.jardData[key] || {
+                      itemName: activeSession.inventoryMap[key]?.itemName || code,
+                      code,
+                      systemQty: activeSession.inventoryMap[key]?.systemQty || 0,
+                      soundQty: 0,
+                      damagedQty: 0,
+                      countedQty: 0,
+                      price: activeSession.inventoryMap[key]?.price || 0,
+                      cost: activeSession.inventoryMap[key]?.cost || 0,
+                      category: activeSession.inventoryMap[key]?.category || 'عام',
+                      time: Date.now(),
+                    };
+                    setEditingItem(j);
+                  }
+                }}
+                onExportExcel={handleExportExcel}
+                onPrintReceipt={handlePrintReceipt}
+                onCompleteAndExport={handleCompleteAndExport}
+                onManualSave={() => saveToLocalStorage(true)}
+                onOpenWhatsApp={() => setIsWhatsAppModalOpen(true)}
+                onResetSession={handleResetSession}
+                highlightedCode={highlightedCode}
+                lastScannedCode={lastScannedCode}
+                lang={lang}
+                filter={activeFilter}
+                onFilterChange={setActiveFilter}
+              />
+            </div>
           </>
         )}
       </div>
 
-      {/* Official A4 Print Receipt View (hidden on screen, visible on window.print()) */}
-      <PrintReceipt session={activeSession} />
-
-      {/* Mobile Floating Bottom Bar - only active when Upload Gatekeeper is open */}
+      {/* Floating Quick-Scroll & Section Jump Pill (Desktop & Tablet) */}
       {isGateOpen && (
-        <div className="sm:hidden fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur-md border-t border-slate-200 px-3 py-2 flex items-center justify-around gap-2 z-40 no-print shadow-lg animate-slide-down">
+        <div className="hidden sm:flex fixed bottom-5 left-5 rtl:left-5 rtl:right-auto ltr:right-5 ltr:left-auto z-40 no-print items-center gap-1.5 bg-slate-900/90 backdrop-blur-md text-white px-2.5 py-2 rounded-2xl shadow-xl border border-slate-700/80">
+          <button
+            type="button"
+            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+            title={isAr ? 'العودة للأعلى' : 'Scroll to Top'}
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold hover:bg-white/15 transition-colors cursor-pointer"
+          >
+            <ArrowUp className="w-3.5 h-3.5" />
+            <span>{isAr ? 'الأعلى' : 'Top'}</span>
+          </button>
           <button
             type="button"
             onClick={() => {
-              const input = document.querySelector('input[type="text"][placeholder*="الباركود"], input[type="text"][placeholder*="barcode"]') as HTMLInputElement;
+              document.getElementById('scanner-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              setTimeout(() => {
+                const input = document.getElementById('barcode-input') as HTMLInputElement | null;
+                input?.focus();
+              }, 250);
+            }}
+            title={isAr ? 'الانتقال للماسح والتركيز عليه' : 'Jump to Scanner'}
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold bg-red-600 hover:bg-red-500 transition-colors cursor-pointer"
+          >
+            <Barcode className="w-3.5 h-3.5" />
+            <span>{isAr ? 'الماسح' : 'Scanner'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              document.getElementById('review-table-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }}
+            title={isAr ? 'الانتقال لجدول المراجعة' : 'Jump to Table'}
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold hover:bg-white/15 transition-colors cursor-pointer"
+          >
+            <Table2 className="w-3.5 h-3.5" />
+            <span>{isAr ? 'الجدول' : 'Table'}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Official A4 Print Receipt View (lazy-mounted only when printing) */}
+      {isPrintReady && (
+        <Suspense fallback={null}>
+          <PrintReceipt session={activeSession} />
+        </Suspense>
+      )}
+
+      {/* Mobile Floating Bottom Bar - only active when Upload Gatekeeper is open */}
+      {isGateOpen && (
+        <div className="sm:hidden fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur-md border-t border-slate-200 px-3 py-2 flex items-center justify-around gap-2 z-40 no-print shadow-lg">
+          <button
+            type="button"
+            onClick={() => {
+              const input = document.getElementById('barcode-input') as HTMLInputElement | null;
               input?.focus();
             }}
             className="flex-1 py-2 px-2 rounded-xl font-bold text-xs bg-red-600 text-white text-center shadow-xs cursor-pointer"
@@ -1247,64 +1384,70 @@ export default function App() {
         </div>
       )}
 
-      {/* Modals */}
-      {editingItem && (
-        <EditModal
-          item={editingItem}
-          onSave={handleSaveEdit}
-          onClose={() => setEditingItem(null)}
-          lang={lang}
-        />
-      )}
+      {/* Lazy-Loaded Modals (only mounted when open!) */}
+      <Suspense fallback={null}>
+        {editingItem && (
+          <EditModal
+            item={editingItem}
+            onSave={handleSaveEdit}
+            onClose={() => setEditingItem(null)}
+            lang={lang}
+          />
+        )}
 
-      {isNewReturnModalOpen && (
-        <NewReturnModal
-          onAdd={handleAddNewReturn}
-          onClose={() => setIsNewReturnModalOpen(false)}
-          lang={lang}
-        />
-      )}
+        {isNewReturnModalOpen && (
+          <NewReturnModal
+            onAdd={handleAddNewReturn}
+            onClose={() => setIsNewReturnModalOpen(false)}
+            lang={lang}
+          />
+        )}
 
-      {/* WhatsApp Report & Record Hub Modal */}
-      <WhatsAppReportModal
-        isOpen={isWhatsAppModalOpen}
-        onClose={() => setIsWhatsAppModalOpen(false)}
-        session={activeSession}
-        masterCatalog={masterCatalog}
-        onBatchApplyItems={handleBatchApplyItems}
-        lang={lang}
-      />
+        {isWhatsAppModalOpen && (
+          <WhatsAppReportModal
+            isOpen={isWhatsAppModalOpen}
+            onClose={() => setIsWhatsAppModalOpen(false)}
+            session={activeSession}
+            masterCatalog={masterCatalog}
+            onBatchApplyItems={handleBatchApplyItems}
+            lang={lang}
+          />
+        )}
+
+        {isOfflineGuideOpen && (
+          <OfflineGuideModal
+            isOpen={isOfflineGuideOpen}
+            onClose={() => setIsOfflineGuideOpen(false)}
+            lang={lang}
+          />
+        )}
+
+        {isThemeModalOpen && (
+          <ThemeSettingsModal
+            isOpen={isThemeModalOpen}
+            onClose={() => setIsThemeModalOpen(false)}
+            config={themeConfig}
+            onSetTheme={setTheme}
+            onSetFont={setFont}
+            onSetFontSize={setFontSize}
+            onSetTabularNums={setTabularNums}
+            onResetDefaults={resetThemeDefaults}
+            lang={lang}
+          />
+        )}
+
+        {isExeModalOpen && (
+          <ExeConverterModal
+            isOpen={isExeModalOpen}
+            onClose={() => setIsExeModalOpen(false)}
+            lang={lang}
+          />
+        )}
+      </Suspense>
 
       {/* Offline Mode Indicator Banner */}
       <OfflineIndicator
         onOpenOfflineGuide={() => setIsOfflineGuideOpen(true)}
-        lang={lang}
-      />
-
-      {/* Offline Guide & Install Assistance Modal */}
-      <OfflineGuideModal
-        isOpen={isOfflineGuideOpen}
-        onClose={() => setIsOfflineGuideOpen(false)}
-        lang={lang}
-      />
-
-      {/* Theme & Fonts Customizer Modal */}
-      <ThemeSettingsModal
-        isOpen={isThemeModalOpen}
-        onClose={() => setIsThemeModalOpen(false)}
-        config={themeConfig}
-        onSetTheme={setTheme}
-        onSetFont={setFont}
-        onSetFontSize={setFontSize}
-        onSetTabularNums={setTabularNums}
-        onResetDefaults={resetThemeDefaults}
-        lang={lang}
-      />
-
-      {/* Windows EXE Desktop App Converter Modal */}
-      <ExeConverterModal
-        isOpen={isExeModalOpen}
-        onClose={() => setIsExeModalOpen(false)}
         lang={lang}
       />
     </div>

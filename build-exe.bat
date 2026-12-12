@@ -17,6 +17,11 @@ if %errorlevel% neq 0 (
     exit /b
 )
 
+if not exist "node_modules" (
+    echo [1.5/3] جاري تثبيت الحزم الأساسية لأول مرة...
+    call npm install --legacy-peer-deps
+)
+
 echo [2/3] بناء وتجهيز واجهة البرنامج (Vite Production Build)...
 call npm run build
 if %errorlevel% neq 0 (

@@ -38,7 +38,7 @@ interface ScannerSectionProps {
   hasMaster?: boolean;
 }
 
-export const ScannerSection: React.FC<ScannerSectionProps> = ({
+export const ScannerSection: React.FC<ScannerSectionProps> = React.memo(({
   session,
   masterCatalog,
   condition,
@@ -75,7 +75,8 @@ export const ScannerSection: React.FC<ScannerSectionProps> = ({
   const isMasterLoaded = hasMaster !== undefined ? hasMaster : Boolean(Object.keys(masterCatalog).length > 0);
   const canScan = isInvoiceLoaded && isMasterLoaded;
 
-  // Live item preview when barcode changes
+  // Instant O(1) exact lookup on barcode change + 220ms debounced fuzzy suggestions
+  // (Prevents hardware barcode scanner bursts from ever triggering expensive searches)
   useEffect(() => {
     const codeTrim = barcode.trim();
     if (!codeTrim) {
@@ -85,26 +86,32 @@ export const ScannerSection: React.FC<ScannerSectionProps> = ({
       return;
     }
 
-    setIsSearchingBarcode(true);
-    const timer = setTimeout(() => {
-      const key = codeTrim.toUpperCase();
-      const item = session?.inventoryMap[key] || masterCatalog[key] || null;
-      setMatchedItem(item);
+    const key = codeTrim.toUpperCase();
+    const exactItem = session?.inventoryMap[key] || masterCatalog[key] || null;
+    if (exactItem) {
+      setMatchedItem(exactItem);
       setIsSearchingBarcode(false);
+      setBarcodeSuggestions([]);
+      return;
+    }
 
-      // If not an exact match and user typed 2+ digits or chars, generate smart suggestions (invoice first, then master)
-      if (!item && codeTrim.length >= 2) {
-        const suggestions = searchItemsWithPriority(codeTrim, session?.inventoryMap, masterCatalog, 4);
-        setBarcodeSuggestions(suggestions);
-      } else {
-        setBarcodeSuggestions([]);
-      }
-    }, 60);
+    setMatchedItem(null);
+    if (codeTrim.length < 2) {
+      setIsSearchingBarcode(false);
+      setBarcodeSuggestions([]);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      const suggestions = searchItemsWithPriority(codeTrim, session?.inventoryMap, masterCatalog, 4);
+      setBarcodeSuggestions(suggestions);
+      setIsSearchingBarcode(false);
+    }, 220);
 
     return () => clearTimeout(timer);
-  }, [barcode, session, masterCatalog]);
+  }, [barcode, session?.inventoryMap, masterCatalog]);
 
-  // Live search inside active invoice + master with Priority Sorting
+  // Debounced live search inside active invoice + master with Priority Sorting
   useEffect(() => {
     const q = searchQuery.trim();
     if (!q || q.length < 1) {
@@ -113,9 +120,13 @@ export const ScannerSection: React.FC<ScannerSectionProps> = ({
       return;
     }
 
-    const matches = searchItemsWithPriority(q, session?.inventoryMap, masterCatalog, 25);
-    setSearchResults(matches);
-    setShowDropdown(matches.length > 0);
+    const timer = setTimeout(() => {
+      const matches = searchItemsWithPriority(q, session?.inventoryMap, masterCatalog, 20);
+      setSearchResults(matches);
+      setShowDropdown(matches.length > 0);
+    }, 100);
+
+    return () => clearTimeout(timer);
   }, [searchQuery, session?.inventoryMap, masterCatalog]);
 
   // Close dropdown when clicking outside
@@ -205,52 +216,25 @@ export const ScannerSection: React.FC<ScannerSectionProps> = ({
   };
 
   return (
-    <section className="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-4 sm:p-5 mb-4">
-      {/* Title */}
-      <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-100">
+    <section id="scanner-section" className="bg-white rounded-2xl border border-slate-200/90 shadow-sm p-3.5 sm:p-4 mb-3">
+      {/* Compact Header */}
+      <div className="flex items-center justify-between pb-2.5 mb-2.5 border-b border-slate-100">
         <div className="flex items-center gap-2">
-          <div className="w-6 h-6 rounded-lg bg-red-100 text-red-700 flex items-center justify-center font-bold text-xs">
-            2
+          <div className="w-6 h-6 rounded-lg bg-red-600 text-white flex items-center justify-center font-black text-xs shadow-2xs">
+            <Barcode className="w-3.5 h-3.5" />
           </div>
-          <h2 className="text-sm sm:text-base font-bold text-slate-900">
-            {isAr
-              ? 'مسح واستلام أصناف الفاتورة الواردة من المخزن الى الفرع'
-              : 'Scan & Receive Inbound Invoice Items (Warehouse to Branch)'}
+          <h2 className="text-sm sm:text-base font-black text-slate-900">
+            {isAr ? 'الماسح والاستلام السريع' : 'Fast Barcode Scanner & Receiving'}
           </h2>
         </div>
+        <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200 flex items-center gap-1">
+          <Zap className="w-3 h-3 text-emerald-600" />
+          <span>{isAr ? 'استجابة فورية' : 'Instant Mode'}</span>
+        </span>
       </div>
 
-      {/* Multi-Criteria Smart Search (Last digits / Price / Name with Priority) */}
-      <div ref={searchContainerRef} className="relative mb-3.5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 mb-1.5">
-          <label className="text-xs font-black text-slate-800 flex items-center gap-1.5">
-            <Search className="w-4 h-4 text-red-600" />
-            <span>
-              {isAr
-                ? '🔍 بحث ذكي متقدم (بآخر 3 أو 4 أرقام من الباركود / سعر البيع / اسم المنتج):'
-                : '🔍 Smart Search (Last 3-4 barcode digits / Price / Product Name):'}
-            </span>
-          </label>
-
-          <span className="text-[11px] font-bold text-red-700 bg-red-50 px-2 py-0.5 rounded-full border border-red-200 self-start sm:self-auto flex items-center gap-1">
-            <Star className="w-3 h-3 text-amber-500 fill-amber-500" />
-            <span>{isAr ? 'الأولوية التلقائية للفاتورة الحالية أولاً ثم الماستر' : 'Priority: Active Invoice first, then Master'}</span>
-          </span>
-        </div>
-
-        {/* Feature quick tags */}
-        <div className="flex flex-wrap items-center gap-1.5 mb-2 text-[10px] text-slate-600 font-bold">
-          <span className="bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
-            🔢 {isAr ? 'آخر 3 أو 4 أرقام بالباركود (مثال: 842)' : 'Last 3-4 digits'}
-          </span>
-          <span className="bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
-            💵 {isAr ? 'سعر البيع (مثال: 150 أو 299)' : 'Price'}
-          </span>
-          <span className="bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
-            🏷️ {isAr ? 'اسم الصنف أو الموديل' : 'Product name'}
-          </span>
-        </div>
-
+      {/* Streamlined Smart Search */}
+      <div ref={searchContainerRef} className="relative mb-3">
         <div className="relative">
           <Search className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 rtl:right-3 ltr:left-3 ltr:right-auto pointer-events-none" />
           <input
@@ -950,4 +934,4 @@ export const ScannerSection: React.FC<ScannerSectionProps> = ({
       </div>
     </section>
   );
-};
+});

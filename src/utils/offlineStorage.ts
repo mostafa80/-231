@@ -13,9 +13,13 @@ export interface PersistedAppState {
   masterCatalog?: Record<string, ReturnItem>;
 }
 
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
+
 function openDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (cachedDbPromise) return cachedDbPromise;
+  cachedDbPromise = new Promise((resolve, reject) => {
     if (typeof window === 'undefined' || !('indexedDB' in window)) {
+      cachedDbPromise = null;
       reject(new Error('IndexedDB not supported'));
       return;
     }
@@ -26,14 +30,48 @@ function openDatabase(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_NAME);
       }
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onclose = () => {
+        cachedDbPromise = null;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      cachedDbPromise = null;
+      reject(request.error);
+    };
   });
+  return cachedDbPromise;
+}
+
+let lastSavedMasterRef: Record<string, ReturnItem> | null = null;
+
+/**
+ * Fast synchronous flush of sessions ONLY (used on beforeunload / pagehide).
+ * Never re-serializes masterCatalog unnecessarily.
+ */
+export function flushSessionsSync(state: {
+  sessions: Session[];
+  activeSessionId: string | null;
+}): void {
+  try {
+    if (state.sessions.length > 0) {
+      const sessionPayload = {
+        timestamp: Date.now(),
+        activeSessionId: state.activeSessionId,
+        sessions: state.sessions,
+      };
+      localStorage.setItem(LOCAL_SESSIONS_KEY, JSON.stringify(sessionPayload));
+    }
+  } catch {
+    // Quota exceeded; IndexedDB handles large payloads
+  }
 }
 
 /**
- * Saves both sessions (invoice + received counts) and masterCatalog immediately
- * to LocalStorage (for synchronous instant recovery) and IndexedDB (for large catalogs & power-loss protection).
+ * Saves sessions and masterCatalog without blocking barcode scanning.
+ * Only serializes masterCatalog to localStorage when its reference actually changes.
  */
 export async function saveAppStateOffline(state: {
   sessions: Session[];
@@ -42,7 +80,7 @@ export async function saveAppStateOffline(state: {
 }): Promise<boolean> {
   const timestamp = Date.now();
 
-  // 1. Synchronous LocalStorage save for sessions (instant protection before power loss)
+  // 1. Save sessions to LocalStorage
   try {
     if (state.sessions.length > 0) {
       const sessionPayload = {
@@ -56,18 +94,21 @@ export async function saveAppStateOffline(state: {
     // Quota exceeded in localStorage; IndexedDB will handle it below
   }
 
-  // Try saving masterCatalog to localStorage if it fits
-  try {
-    if (Object.keys(state.masterCatalog).length > 0) {
-      localStorage.setItem(LOCAL_MASTER_KEY, JSON.stringify(state.masterCatalog));
-    } else {
-      localStorage.removeItem(LOCAL_MASTER_KEY);
+  // 2. Only serialize masterCatalog to localStorage when it actually changed!
+  if (state.masterCatalog !== lastSavedMasterRef) {
+    lastSavedMasterRef = state.masterCatalog;
+    try {
+      if (Object.keys(state.masterCatalog).length > 0) {
+        localStorage.setItem(LOCAL_MASTER_KEY, JSON.stringify(state.masterCatalog));
+      } else {
+        localStorage.removeItem(LOCAL_MASTER_KEY);
+      }
+    } catch {
+      // Master catalog might be >5MB; IndexedDB below handles unlimited size
     }
-  } catch {
-    // Master catalog might be >5MB; IndexedDB below handles unlimited size
   }
 
-  // 2. IndexedDB full state save (unlimited offline capacity for Master + Invoices + Counts)
+  // 3. IndexedDB full state save (unlimited offline capacity, reuses open DB connection)
   try {
     const db = await openDatabase();
     await new Promise<void>((resolve, reject) => {
@@ -82,14 +123,8 @@ export async function saveAppStateOffline(state: {
         } satisfies PersistedAppState,
         'latest'
       );
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        reject(tx.error);
-      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
     });
     return true;
   } catch {
@@ -152,18 +187,11 @@ export async function loadAppStateOffline(): Promise<PersistedAppState | null> {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const store = tx.objectStore(STORE_NAME);
       const req = store.get('latest');
-      req.onsuccess = () => {
-        db.close();
-        resolve(req.result as PersistedAppState | undefined);
-      };
-      req.onerror = () => {
-        db.close();
-        reject(req.error);
-      };
+      req.onsuccess = () => resolve(req.result as PersistedAppState | undefined);
+      req.onerror = () => reject(req.error);
     });
 
     if (idbData && idbData.sessions && idbData.sessions.length > 0) {
-      // If localStorage has a newer timestamp (e.g. from synchronous beforeunload), merge its sessions with idb masterCatalog
       if (syncState.timestamp && syncState.sessions && syncState.timestamp > (idbData.timestamp || 0)) {
         return {
           timestamp: syncState.timestamp,
@@ -199,6 +227,7 @@ export async function loadAppStateOffline(): Promise<PersistedAppState | null> {
  * Clears saved offline data when explicitly starting a fresh empty session from scratch.
  */
 export async function clearOfflineStorage(): Promise<void> {
+  lastSavedMasterRef = null;
   try {
     localStorage.removeItem(LOCAL_SESSIONS_KEY);
     localStorage.removeItem(LOCAL_MASTER_KEY);
@@ -210,14 +239,8 @@ export async function clearOfflineStorage(): Promise<void> {
     await new Promise<void>((resolve) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).delete('latest');
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
     });
   } catch {
     // ignore

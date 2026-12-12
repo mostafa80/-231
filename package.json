@@ -32,7 +32,7 @@
         "nsis",
         "portable"
       ],
-      "icon": "public/icon.png"
+      "icon": "public/pwa-512x512.png"
     },
     "nsis": {
       "oneClick": false,
