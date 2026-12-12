@@ -23,8 +23,8 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Build web app (Vite)
-        run: npm run build
+      - name: Build web app for desktop (relative paths)
+        run: npm run build:electron
 
       - name: Build Windows Installer & Portable EXE
         run: npx electron-builder --win nsis portable --x64 --publish never

@@ -4,8 +4,11 @@ import path from 'path';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({ mode }) => {
+  const isElectron = mode === 'electron';
   return {
+    // Electron loads dist/index.html via file://, so asset paths must be relative
+    base: isElectron ? './' : '/',
     plugins: [
       react(),
       tailwindcss(),

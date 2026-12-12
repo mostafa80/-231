@@ -11,9 +11,10 @@
     "clean": "rm -rf dist server.js dist-electron",
     "lint": "tsc --noEmit",
     "electron:start": "electron electron/main.cjs",
-    "build:exe": "vite build && electron-builder --win --x64",
-    "build:portable": "vite build && electron-builder --win portable --x64",
-    "build:dir": "vite build && electron-builder --dir"
+    "build:electron": "vite build --mode electron",
+    "build:exe": "vite build --mode electron && electron-builder --win --x64",
+    "build:portable": "vite build --mode electron && electron-builder --win portable --x64",
+    "build:dir": "vite build --mode electron && electron-builder --dir"
   },
   "build": {
     "appId": "com.somuch.alestlamat",

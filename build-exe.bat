@@ -23,7 +23,7 @@ if not exist "node_modules" (
 )
 
 echo [2/3] بناء وتجهيز واجهة البرنامج (Vite Production Build)...
-call npm run build
+call npm run build:electron
 if %errorlevel% neq 0 (
     echo [خطأ] فشلت عملية بناء الواجهة. يرجى التأكد من تشغيل npm install أولاً.
     pause
